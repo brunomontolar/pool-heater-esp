@@ -40,6 +40,17 @@ const EP_PUMP = 12;      /* APP_EP_PUMP_RELAY */
 const EP_AUTO_CONTROL = 13; /* APP_EP_AUTO_ENABLE */
 const EP_SETPOINT = 14;  /* APP_EP_POOL_SETPOINT */
 
+/* Must mirror the firmware's own reporting config in main/app_config.h
+ * (APP_REPORT_MIN_INTERVAL_S / APP_REPORT_MAX_INTERVAL_S /
+ * APP_REPORT_DELTA_CENTIDEGREES) - reporting.temperature() defaults to a
+ * 3600s max interval and a 1.00C reportable change, which silently
+ * overwrites the firmware's tighter config on every pairing/reconfigure
+ * (Configure Reporting is authoritative on-device; last write wins). Left
+ * that mismatched for a while, the pool sensor - which drifts slowly and
+ * rarely crosses a 1.00C threshold - looked "stuck" for up to an hour at a
+ * time even though it was reporting exactly as configured. */
+const TEMPERATURE_REPORTING_OVERRIDE = {min: 5, max: 90, change: 20};
+
 const definition = {
     zigbeeModel: ['TempPump'],
     model: 'TempPump',
@@ -73,11 +84,11 @@ const definition = {
     configure: async (device, coordinatorEndpoint, logger) => {
         const collectorEp = device.getEndpoint(EP_COLLECTOR);
         await reporting.bind(collectorEp, coordinatorEndpoint, ['msTemperatureMeasurement']);
-        await reporting.temperature(collectorEp);
+        await reporting.temperature(collectorEp, TEMPERATURE_REPORTING_OVERRIDE);
 
         const poolEp = device.getEndpoint(EP_POOL);
         await reporting.bind(poolEp, coordinatorEndpoint, ['msTemperatureMeasurement']);
-        await reporting.temperature(poolEp);
+        await reporting.temperature(poolEp, TEMPERATURE_REPORTING_OVERRIDE);
 
         const pumpEp = device.getEndpoint(EP_PUMP);
         await reporting.bind(pumpEp, coordinatorEndpoint, ['genOnOff']);
