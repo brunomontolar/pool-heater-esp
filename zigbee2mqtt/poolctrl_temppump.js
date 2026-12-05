@@ -65,6 +65,13 @@ const definition = {
      * thermostat attributes we don't use here. */
     fromZigbee: [fz.temperature, fz.on_off, fz.thermostat],
     toZigbee: [tz.on_off, tz.thermostat_occupied_heating_setpoint],
+    /* `true` enables Z2M's generic OTA support (query/update commands,
+     * progress reporting) without a manufacturerName/modelId match
+     * descriptor - this device isn't on the public zigbee-OTA index, so
+     * matching happens entirely through Z2M's local override index instead
+     * (manufacturerCode/imageType/fileVersion in the image itself). See
+     * zigbee2mqtt/ota/README.md for how to build and serve an image. */
+    ota: true,
     exposes: [
         e.temperature().withEndpoint('collector').withDescription('Solar collector temperature'),
         e.temperature().withEndpoint('pool').withDescription('Pool water temperature'),
