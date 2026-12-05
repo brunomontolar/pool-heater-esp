@@ -28,6 +28,40 @@ static const thermistor_params_t s_therm_params = {
  * temperature delta. */
 static bool s_pump_commanded_on = false;
 
+/* How many consecutive identical readings count as "stuck" rather than a
+ * genuinely stable temperature - see APP_STALE_READING_TIMEOUT_MS. */
+#define STALE_READING_CYCLES (APP_STALE_READING_TIMEOUT_MS / APP_CONTROL_LOOP_INTERVAL_MS)
+
+typedef struct {
+    int16_t last_centidegrees;
+    uint32_t unchanged_cycles;
+    bool fault;
+} sensor_health_t;
+
+/* INT16_MIN as the initial "last" value is never a plausible real reading,
+ * so the first successful read always counts as a change instead of
+ * tripping a false fault at boot. */
+static sensor_health_t s_collector_health = { .last_centidegrees = INT16_MIN };
+static sensor_health_t s_pool_health = { .last_centidegrees = INT16_MIN };
+
+/* Returns true once `centidegrees` has read identically for
+ * STALE_READING_CYCLES in a row. Observed in the field: a collector
+ * thermistor stuck reporting a stale, previously-hot value kept the pump
+ * running and actively cooled the pool through a since-cooled collector -
+ * real sensor noise/drift makes a perfectly flat reading implausible over
+ * this long, so it's treated as the channel being stuck rather than the
+ * temperature genuinely holding still. */
+static bool sensor_health_update(sensor_health_t *health, int16_t centidegrees)
+{
+    if (centidegrees == health->last_centidegrees) {
+        health->unchanged_cycles++;
+    } else {
+        health->last_centidegrees = centidegrees;
+        health->unchanged_cycles = 0;
+    }
+    return health->unchanged_cycles >= STALE_READING_CYCLES;
+}
+
 static void pump_control_task(void *arg)
 {
     for (;;) {
@@ -49,12 +83,28 @@ static void pump_control_task(void *arg)
         zb_main_report_temperature(APP_EP_THERMISTOR_1, t1_centidegrees);
         zb_main_report_temperature(APP_EP_THERMISTOR_2, t2_centidegrees);
 
+        bool t1_stuck = sensor_health_update(&s_collector_health, t1_centidegrees);
+        bool t2_stuck = sensor_health_update(&s_pool_health, t2_centidegrees);
+        if (t1_stuck != s_collector_health.fault) {
+            s_collector_health.fault = t1_stuck;
+            ESP_LOGW(TAG, "Collector thermistor reading %s",
+                     t1_stuck ? "stuck (unchanged for 5+ min) - forcing pump off" : "recovered");
+        }
+        if (t2_stuck != s_pool_health.fault) {
+            s_pool_health.fault = t2_stuck;
+            ESP_LOGW(TAG, "Pool thermistor reading %s",
+                     t2_stuck ? "stuck (unchanged for 5+ min) - forcing pump off" : "recovered");
+        }
+        zb_main_report_sensor_fault(APP_EP_COLLECTOR_FAULT, s_collector_health.fault);
+        zb_main_report_sensor_fault(APP_EP_POOL_FAULT, s_pool_health.fault);
+        bool sensor_fault = s_collector_health.fault || s_pool_health.fault;
+
         int32_t delta_centidegrees = (int32_t)t1_centidegrees - (int32_t)t2_centidegrees;
 
         bool override_active = zb_main_is_manual_override_active();
         bool auto_enabled = zb_main_is_auto_control_enabled();
         if (!override_active) {
-            if (auto_enabled) {
+            if (auto_enabled && !sensor_fault) {
                 /* t2 (APP_EP_THERMISTOR_2) is treated as the pool-water
                  * sensor and t1 (collector) as the heat source, matching the
                  * existing delta convention below (ON when the collector is
@@ -84,9 +134,10 @@ static void pump_control_task(void *arg)
             zb_main_set_pump_state(s_pump_commanded_on);
         }
 
-        ESP_LOGI(TAG, "T1=%.2fC T2=%.2fC delta=%.2fC pump=%s%s%s", t1_c, t2_c, (double)(t1_c - t2_c),
+        ESP_LOGI(TAG, "T1=%.2fC T2=%.2fC delta=%.2fC pump=%s%s%s%s", t1_c, t2_c, (double)(t1_c - t2_c),
                  s_pump_commanded_on ? "ON" : "OFF", override_active ? " (manual override active)" : "",
-                 (!override_active && !auto_enabled) ? " (auto control disabled)" : "");
+                 (!override_active && !auto_enabled) ? " (auto control disabled)" : "",
+                 sensor_fault ? " (SENSOR FAULT - stuck reading)" : "");
 
         vTaskDelay(pdMS_TO_TICKS(APP_CONTROL_LOOP_INTERVAL_MS));
     }

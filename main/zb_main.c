@@ -211,7 +211,8 @@ static void zb_schedule_commissioning_retry(ezb_bdb_comm_mode_mask_t mode, uint3
 
 /* ---------------------------------------------------------------------- */
 /* Attribute reporting configuration (Temperature Measurement ep 10/11,    */
-/* On/Off ep 12/13, Thermostat OccupiedHeatingSetpoint ep 14)              */
+/* On/Off ep 12/13, Thermostat OccupiedHeatingSetpoint ep 14,              */
+/* On/Off stale-reading fault flags ep 15/16)                              */
 /* ---------------------------------------------------------------------- */
 
 /* Shared by the per-cluster helpers below. `delta` is the ZCL "reportable
@@ -288,6 +289,8 @@ static void zb_configure_all_reporting(void)
     zb_configure_on_off_reporting(APP_EP_PUMP_RELAY);
     zb_configure_on_off_reporting(APP_EP_AUTO_ENABLE);
     zb_configure_setpoint_reporting(APP_EP_POOL_SETPOINT);
+    zb_configure_on_off_reporting(APP_EP_COLLECTOR_FAULT);
+    zb_configure_on_off_reporting(APP_EP_POOL_FAULT);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -572,6 +575,21 @@ static esp_err_t zb_create_device(void)
     zb_set_basic_cluster_strings(setpoint_ep);
     ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, setpoint_ep), TAG, "Failed to add pool setpoint endpoint");
 
+    /* Stale-reading fail-safe flags (see pump_control.c's sensor_health_update()) -
+     * plain On/Off clusters purely for visibility in Z2M/Home Assistant, same
+     * pattern as the auto-enable kill switch above. Default off (no fault),
+     * which is already EZB_ZHA_ON_OFF_LIGHT_CONFIG()'s startup state. */
+    ezb_zha_on_off_light_config_t collector_fault_cfg = EZB_ZHA_ON_OFF_LIGHT_CONFIG();
+    ezb_af_ep_desc_t collector_fault_ep = ezb_zha_create_on_off_light(APP_EP_COLLECTOR_FAULT, &collector_fault_cfg);
+    zb_set_basic_cluster_strings(collector_fault_ep);
+    ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, collector_fault_ep), TAG,
+                         "Failed to add collector fault endpoint");
+
+    ezb_zha_on_off_light_config_t pool_fault_cfg = EZB_ZHA_ON_OFF_LIGHT_CONFIG();
+    ezb_af_ep_desc_t pool_fault_ep = ezb_zha_create_on_off_light(APP_EP_POOL_FAULT, &pool_fault_cfg);
+    zb_set_basic_cluster_strings(pool_fault_ep);
+    ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, pool_fault_ep), TAG, "Failed to add pool fault endpoint");
+
     ESP_RETURN_ON_ERROR(ezb_af_device_desc_register(dev_desc), TAG, "Failed to register device descriptor");
 
     uint8_t auto_enable_startup_value = s_auto_control_enabled ? 1 : 0;
@@ -728,6 +746,15 @@ void zb_main_set_pump_state(bool on)
      * for automatic control, only for a genuine remote On/Off write. Drive
      * it directly here instead of depending on that callback. */
     relay_set(on);
+}
+
+void zb_main_report_sensor_fault(uint8_t endpoint_id, bool faulted)
+{
+    uint8_t value = faulted ? 1 : 0;
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_zcl_set_attr_value(endpoint_id, EZB_ZCL_CLUSTER_ID_ON_OFF, EZB_ZCL_CLUSTER_SERVER,
+                           EZB_ZCL_ATTR_ON_OFF_ON_OFF_ID, EZB_ZCL_STD_MANUF_CODE, &value, false);
+    esp_zigbee_lock_release();
 }
 
 bool zb_main_is_manual_override_active(void)

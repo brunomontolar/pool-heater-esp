@@ -71,11 +71,13 @@ extern "C" {
 /* Zigbee endpoints (HA profile)                                          */
 /* ---------------------------------------------------------------------- */
 
-#define APP_EP_THERMISTOR_1  10 /* Temperature Measurement cluster (0x0402) */
-#define APP_EP_THERMISTOR_2  11 /* Temperature Measurement cluster (0x0402) */
-#define APP_EP_PUMP_RELAY    12 /* On/Off cluster (0x0006)                  */
-#define APP_EP_AUTO_ENABLE   13 /* On/Off cluster (0x0006) - gates hysteresis control */
-#define APP_EP_POOL_SETPOINT 14 /* Thermostat cluster (0x0201) - OccupiedHeatingSetpoint */
+#define APP_EP_THERMISTOR_1     10 /* Temperature Measurement cluster (0x0402) */
+#define APP_EP_THERMISTOR_2     11 /* Temperature Measurement cluster (0x0402) */
+#define APP_EP_PUMP_RELAY       12 /* On/Off cluster (0x0006)                  */
+#define APP_EP_AUTO_ENABLE      13 /* On/Off cluster (0x0006) - gates hysteresis control */
+#define APP_EP_POOL_SETPOINT    14 /* Thermostat cluster (0x0201) - OccupiedHeatingSetpoint */
+#define APP_EP_COLLECTOR_FAULT  15 /* On/Off cluster (0x0006) - stale-reading fail-safe flag, THERMISTOR_1 */
+#define APP_EP_POOL_FAULT       16 /* On/Off cluster (0x0006) - stale-reading fail-safe flag, THERMISTOR_2 */
 
 /* ZCL string attributes are length-prefixed: first byte = length, then the
  * bytes themselves (no NUL terminator). Keep the \xNN prefix in sync with the
@@ -104,6 +106,15 @@ extern "C" {
 /* How long a manual on/off write from Home Assistant/Z2M suppresses automatic
  * control before the hysteresis loop resumes driving the relay itself. */
 #define APP_MANUAL_OVERRIDE_TIMEOUT_MS (30 * 60 * 1000) /* 30 minutes */
+
+/* Fail-safe for a thermistor channel that reads exactly the same value for
+ * too long - seen in practice as a collector reading stuck at a stale,
+ * previously-hot value that kept the pump running and actively cooled the
+ * pool through a since-cooled collector. Real sensor noise/drift makes a
+ * perfectly flat reading implausible over this long, so it's treated as the
+ * channel being stuck rather than the temperature genuinely holding still.
+ * See pump_control.c's sensor_health_update(). */
+#define APP_STALE_READING_TIMEOUT_MS (5 * 60 * 1000) /* 5 minutes */
 
 /* Default pool heating setpoint (APP_EP_POOL_SETPOINT's OccupiedHeatingSetpoint),
  * in centidegrees C. Once the pool thermistor reads at or above this, the
