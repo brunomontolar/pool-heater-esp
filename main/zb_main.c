@@ -687,7 +687,9 @@ static esp_err_t zb_create_device(void)
                                                                   EZB_ZCL_ATTR_OTA_UPGRADE_CURRENT_FILE_VERSION_ID,
                                                                   &ota_initial_file_version),
                          TAG, "Failed to set OTA current file version");
-    ezb_zcl_ota_upgrade_set_download_block_size(APP_EP_PUMP_RELAY, APP_OTA_DOWNLOAD_BLOCK_SIZE);
+    /* (Download block size is set after ezb_af_device_desc_register() below -
+     * calling it here, before the endpoint is registered, asserts inside
+     * ota_upgrade_downloading_context_get() and boot-loops the device.) */
 
     ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, pump_ep), TAG, "Failed to add pump relay endpoint");
 
@@ -745,6 +747,13 @@ static esp_err_t zb_create_device(void)
     ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, pool_fault_ep), TAG, "Failed to add pool fault endpoint");
 
     ESP_RETURN_ON_ERROR(ezb_af_device_desc_register(dev_desc), TAG, "Failed to register device descriptor");
+
+    /* Must come after registration: the OTA client's per-endpoint download
+     * context only exists once the endpoint is registered with the stack. */
+    /* Non-fatal: on failure the client just uses the SDK's default block size. */
+    if (ezb_zcl_ota_upgrade_set_download_block_size(APP_EP_PUMP_RELAY, APP_OTA_DOWNLOAD_BLOCK_SIZE) != EZB_ERR_NONE) {
+        ESP_LOGW(TAG, "OTA: failed to set download block size, using SDK default");
+    }
 
     uint8_t auto_enable_startup_value = s_auto_control_enabled ? 1 : 0;
     ezb_zcl_set_attr_value(APP_EP_AUTO_ENABLE, EZB_ZCL_CLUSTER_ID_ON_OFF, EZB_ZCL_CLUSTER_SERVER,
