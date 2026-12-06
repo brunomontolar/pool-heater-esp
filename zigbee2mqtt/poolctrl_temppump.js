@@ -53,6 +53,11 @@ const EP_POOL_FAULT = 16;      /* APP_EP_POOL_FAULT - stale-reading fail-safe fl
  * time even though it was reporting exactly as configured. */
 const TEMPERATURE_REPORTING_OVERRIDE = {min: 5, max: 90, change: 20};
 
+/* Same trap for the setpoint: reporting.thermostatOccupiedHeatingSetpoint()
+ * defaults to a 3600s max interval. Mirror APP_SETPOINT_REPORT_* in
+ * main/app_config.h (1s min, 90s heartbeat, 0.10C change). */
+const SETPOINT_REPORTING_OVERRIDE = {min: 1, max: 90, change: 10};
+
 const definition = {
     zigbeeModel: ['TempPump'],
     model: 'TempPump',
@@ -124,7 +129,7 @@ const definition = {
 
         const setpointEp = device.getEndpoint(EP_SETPOINT);
         await reporting.bind(setpointEp, coordinatorEndpoint, ['hvacThermostat']);
-        await reporting.thermostatOccupiedHeatingSetpoint(setpointEp);
+        await reporting.thermostatOccupiedHeatingSetpoint(setpointEp, SETPOINT_REPORTING_OVERRIDE);
 
         const collectorFaultEp = device.getEndpoint(EP_COLLECTOR_FAULT);
         await reporting.bind(collectorFaultEp, coordinatorEndpoint, ['genOnOff']);

@@ -176,12 +176,18 @@ typedef struct {
     ezb_bdb_comm_mode_mask_t mode;
 } zb_retry_ctx_t;
 
+/* At most one retry pending at a time: the stack can report several
+ * failures for one attempt, and each would otherwise start its own
+ * parallel retry chain. */
+static volatile bool s_retry_pending = false;
+
 static void zb_retry_timer_cb(void *arg)
 {
     zb_retry_ctx_t *ctx = (zb_retry_ctx_t *)arg;
     esp_timer_handle_t timer = ctx->timer;
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
+    s_retry_pending = false;
     ezb_bdb_start_top_level_commissioning(ctx->mode);
     esp_zigbee_lock_release();
 
@@ -191,6 +197,9 @@ static void zb_retry_timer_cb(void *arg)
 
 static void zb_schedule_commissioning_retry(ezb_bdb_comm_mode_mask_t mode, uint32_t delay_ms)
 {
+    if (s_retry_pending) {
+        return;
+    }
     zb_retry_ctx_t *ctx = calloc(1, sizeof(*ctx));
     if (ctx == NULL) {
         ESP_LOGE(TAG, "Out of memory scheduling commissioning retry");
@@ -207,6 +216,7 @@ static void zb_schedule_commissioning_retry(ezb_bdb_comm_mode_mask_t mode, uint3
         free(ctx);
         return;
     }
+    s_retry_pending = true;
     esp_timer_start_once(ctx->timer, (uint64_t)delay_ms * 1000);
 }
 
@@ -610,6 +620,13 @@ static bool zb_app_signal_handler(const ezb_app_signal_t *app_signal)
              * of retrying forever; needs another 5s BOOT hold to try again. */
             s_pairing_mode_active = false;
             ESP_LOGW(TAG, "Pairing window closed without joining (status 0x%02x) - hold BOOT again to retry", status);
+        } else if (!s_pairing_mode_active && ezb_bdb_is_factory_new()) {
+            /* A factory-new device only steers inside a pairing window. The
+             * stack can deliver more than one STEERING result per attempt,
+             * so a second failure can arrive after the branch above already
+             * closed the window - without this check it fell through to the
+             * retry below and kept steering forever, outside any window. */
+            ESP_LOGD(TAG, "Ignoring steering failure (status 0x%02x) outside pairing window", status);
         } else {
             ESP_LOGW(TAG, "Failed to join network with status(0x%02x), retrying", status);
             zb_schedule_commissioning_retry(EZB_BDB_MODE_NETWORK_STEERING, 1000);
@@ -728,6 +745,19 @@ static esp_err_t zb_create_device(void)
     int16_t initial_setpoint_centidegrees = s_pool_setpoint_centidegrees;
     ezb_zcl_thermostat_cluster_desc_add_attr(thermostat_desc, EZB_ZCL_ATTR_THERMOSTAT_OCCUPIED_HEATING_SETPOINT_ID,
                                              &initial_setpoint_centidegrees);
+    /* An optional attribute added after creation doesn't get the REPORTING
+     * access flag, so no reporting slot is allocated for it at registration:
+     * the boot log warned "No reporting slot found for endpoint 14" and Z2M's
+     * configReport failed with UNREPORTABLE_ATTRIBUTE. Set it explicitly
+     * (before ezb_af_device_desc_register()). */
+    ezb_zcl_attr_desc_t setpoint_attr = ezb_zcl_cluster_get_attr_desc(
+        thermostat_desc, EZB_ZCL_ATTR_THERMOSTAT_OCCUPIED_HEATING_SETPOINT_ID, EZB_ZCL_STD_MANUF_CODE);
+    if (setpoint_attr != EZB_INVALID_ZCL_ATTR_DESC) {
+        ezb_zcl_attr_desc_set_access(setpoint_attr,
+                                     ezb_zcl_attr_desc_get_access(setpoint_attr) | EZB_ZCL_ATTR_ACCESS_REPORTING);
+    } else {
+        ESP_LOGW(TAG, "OccupiedHeatingSetpoint attribute not found - setpoint won't be reportable");
+    }
     zb_set_basic_cluster_strings(setpoint_ep);
     ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, setpoint_ep), TAG, "Failed to add pool setpoint endpoint");
 

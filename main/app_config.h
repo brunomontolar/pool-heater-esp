@@ -67,6 +67,18 @@ extern "C" {
 #define APP_LED_ACTIVE_HIGH       0
 #define APP_LED_BLINK_INTERVAL_MS 300 /* toggle period while pairing (~1.7Hz) */
 
+/* XIAO ESP32C6 RF switch (onboard ceramic antenna vs U.FL connector).
+ * Nothing in ESP-IDF configures it (Seeed's Arduino variant does, at boot):
+ * left alone, GPIO3 floats and the radio only gets a weak, leaky path - seen
+ * here as every router's link quality below the stack's default join
+ * threshold, plus timeouts on the TC link key exchange and Z2M interview.
+ * GPIO3 low enables the switch; GPIO14 selects the antenna (low = onboard
+ * ceramic, high = external U.FL). Set APP_RF_USE_EXTERNAL_ANTENNA to 1 only
+ * if an antenna is actually connected to the U.FL port. */
+#define APP_RF_SWITCH_ENABLE_GPIO   GPIO_NUM_3
+#define APP_RF_ANTENNA_SELECT_GPIO  GPIO_NUM_14
+#define APP_RF_USE_EXTERNAL_ANTENNA 0
+
 /* ---------------------------------------------------------------------- */
 /* Zigbee endpoints (HA profile)                                          */
 /* ---------------------------------------------------------------------- */

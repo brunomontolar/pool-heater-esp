@@ -27,6 +27,15 @@ Project skeleton builds cleanly (`idf.py build`).
 
 Pin assignments and I2C address live in [`main/app_config.h`](main/app_config.h).
 
+**RF switch (XIAO ESP32C6):** the board routes its radio through an RF switch to either the
+onboard ceramic antenna or the U.FL connector. ESP-IDF doesn't configure it (Seeed's Arduino
+board package does), so `rf_switch_init()` in [`main/main.c`](main/main.c) drives GPIO3 low
+(enable) and GPIO14 low (onboard antenna) before the Zigbee stack starts. Without it the radio
+ran about 20 dB weaker: every router fell below the stack's join link-quality threshold (75),
+so fresh pairing failed with BDB status `0x03` (no network), and with that threshold lowered
+the TC link key exchange and Z2M interview timed out instead. If you attach an external antenna,
+set `APP_RF_USE_EXTERNAL_ANTENNA` to 1 in `app_config.h`.
+
 ## Zigbee endpoints (HA profile)
 
 | Endpoint | Cluster                          | Purpose                                          |
@@ -149,11 +158,8 @@ revision) - so Z2M gets pushed updates when the pump relay or auto-control switc
 on its own (e.g. the hysteresis loop turning the pump on/off, or the manual-override timeout
 elapsing), not just in response to a write from Z2M/Home Assistant.
 
-Whether the On/Off (ep 12/13) and Thermostat (ep 14) reporting slots are actually available
-depends on the ZHA device-type macros pre-allocating them the same way they do for Temperature
-Measurement - unconfirmed for `OccupiedHeatingSetpoint` specifically, since it's added to the
-Thermostat cluster descriptor after creation as an optional attribute (see `zb_create_device` in
-`main/zb_main.c`). If a reporting slot is missing, `zb_configure_reporting()` just logs a
-`No reporting slot found for endpoint ... ` warning at boot and that attribute falls back to
-read/write-only (no push reports, still fully controllable) - check the boot log after
-flashing.
+All endpoints get a reporting slot. `OccupiedHeatingSetpoint` (ep 14) is an optional attribute
+added to the Thermostat cluster after creation, so `zb_create_device` in `main/zb_main.c` sets its
+`REPORTING` access flag explicitly - without it no slot is allocated, the boot log warns
+`No reporting slot found for endpoint 14`, and Z2M's Reconfigure fails with
+`UNREPORTABLE_ATTRIBUTE`.
