@@ -15,6 +15,7 @@
 #include "esp_check.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -175,12 +176,18 @@ typedef struct {
     ezb_bdb_comm_mode_mask_t mode;
 } zb_retry_ctx_t;
 
+/* At most one retry pending at a time: the stack can report several
+ * failures for one attempt, and each would otherwise start its own
+ * parallel retry chain. */
+static volatile bool s_retry_pending = false;
+
 static void zb_retry_timer_cb(void *arg)
 {
     zb_retry_ctx_t *ctx = (zb_retry_ctx_t *)arg;
     esp_timer_handle_t timer = ctx->timer;
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
+    s_retry_pending = false;
     ezb_bdb_start_top_level_commissioning(ctx->mode);
     esp_zigbee_lock_release();
 
@@ -190,6 +197,9 @@ static void zb_retry_timer_cb(void *arg)
 
 static void zb_schedule_commissioning_retry(ezb_bdb_comm_mode_mask_t mode, uint32_t delay_ms)
 {
+    if (s_retry_pending) {
+        return;
+    }
     zb_retry_ctx_t *ctx = calloc(1, sizeof(*ctx));
     if (ctx == NULL) {
         ESP_LOGE(TAG, "Out of memory scheduling commissioning retry");
@@ -206,12 +216,14 @@ static void zb_schedule_commissioning_retry(ezb_bdb_comm_mode_mask_t mode, uint3
         free(ctx);
         return;
     }
+    s_retry_pending = true;
     esp_timer_start_once(ctx->timer, (uint64_t)delay_ms * 1000);
 }
 
 /* ---------------------------------------------------------------------- */
 /* Attribute reporting configuration (Temperature Measurement ep 10/11,    */
-/* On/Off ep 12/13, Thermostat OccupiedHeatingSetpoint ep 14)              */
+/* On/Off ep 12/13, Thermostat OccupiedHeatingSetpoint ep 14,              */
+/* On/Off stale-reading fault flags ep 15/16)                              */
 /* ---------------------------------------------------------------------- */
 
 /* Shared by the per-cluster helpers below. `delta` is the ZCL "reportable
@@ -288,6 +300,8 @@ static void zb_configure_all_reporting(void)
     zb_configure_on_off_reporting(APP_EP_PUMP_RELAY);
     zb_configure_on_off_reporting(APP_EP_AUTO_ENABLE);
     zb_configure_setpoint_reporting(APP_EP_POOL_SETPOINT);
+    zb_configure_on_off_reporting(APP_EP_COLLECTOR_FAULT);
+    zb_configure_on_off_reporting(APP_EP_POOL_FAULT);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -370,6 +384,131 @@ static void zb_setpoint_attr_change_handler(ezb_zcl_set_attr_value_message_t *me
     ESP_LOGI(TAG, "Pool heating setpoint changed to %d centidegrees C from network", s_pool_setpoint_centidegrees);
 }
 
+/* ---------------------------------------------------------------------- */
+/* OTA Upgrade client (ep 12's additional cluster, 0x0019)                 */
+/* ---------------------------------------------------------------------- */
+
+/* API shape (cluster creation, attribute/callback IDs, message field names)
+ * confirmed against Espressif's own esp-zigbee-sdk OTA client example
+ * (examples/ota_upgrade/ota_client, same SDK version this project targets).
+ *
+ * This firmware only ever receives images produced by its own
+ * tools/package_ota_image.py, which always emits the simplest valid ZCL OTA
+ * file: a 56-byte mandatory header with no optional fields, followed by one
+ * 6-byte sub-element header (tag 0x0000 "Upgrade Image"), then the raw app
+ * .bin - see that script for the exact byte layout it writes. So unlike a
+ * general-purpose ZCL OTA file parser (which has to handle optional header
+ * fields and multiple/arbitrary sub-elements), this only needs to skip
+ * exactly OTA_HEADER_SKIP_BYTES bytes - however many incoming blocks that
+ * takes - and then stream everything after that straight to flash. */
+#define OTA_HEADER_SKIP_BYTES 62 /* 56-byte mandatory header + 6-byte element header */
+
+static esp_ota_handle_t       s_ota_handle;
+static const esp_partition_t *s_ota_partition;
+static uint32_t               s_ota_skipped_bytes;
+static uint32_t               s_ota_written_bytes;
+static uint32_t               s_ota_expected_bytes; /* raw app-image bytes, set at the START stage */
+
+static void zb_ota_query_next_image_rsp_handler(ezb_zcl_ota_upgrade_query_next_image_rsp_message_t *message)
+{
+    if (message == NULL) {
+        return;
+    }
+    /* Only logged - the OTA client cluster itself decides whether to
+     * proceed to the block-transfer stage based on in.image.status; there's
+     * nothing else for the application to do at this stage. */
+    ESP_LOGI(TAG, "OTA: query next image response, status(0x%02x)", message->in.image.status);
+}
+
+static void zb_ota_progress_handler(ezb_zcl_ota_upgrade_client_progress_message_t *message)
+{
+    if (message == NULL) {
+        return;
+    }
+
+    esp_err_t ret = ESP_OK;
+
+    switch (message->in.progress) {
+    case EZB_ZCL_OTA_UPGRADE_PROGRESS_START:
+        s_ota_partition = esp_ota_get_next_update_partition(NULL);
+        if (s_ota_partition == NULL) {
+            ESP_LOGE(TAG, "OTA: no free update partition");
+            ret = ESP_ERR_NOT_FOUND;
+            break;
+        }
+        s_ota_skipped_bytes = 0;
+        s_ota_written_bytes = 0;
+        s_ota_expected_bytes = (message->in.start.image_size > OTA_HEADER_SKIP_BYTES)
+                                   ? (message->in.start.image_size - OTA_HEADER_SKIP_BYTES)
+                                   : 0;
+        ret = esp_ota_begin(s_ota_partition, OTA_WITH_SEQUENTIAL_WRITES, &s_ota_handle);
+        ESP_LOGI(TAG, "OTA: starting update, image_size=%lu expected_app_bytes=%lu",
+                 (unsigned long)message->in.start.image_size, (unsigned long)s_ota_expected_bytes);
+        break;
+
+    case EZB_ZCL_OTA_UPGRADE_PROGRESS_RECEIVING: {
+        const uint8_t *block = message->in.receiving.block;
+        uint32_t block_size = message->in.receiving.block_size;
+        uint32_t block_offset = 0;
+
+        /* Still skipping the file header - discard bytes until we've seen
+         * OTA_HEADER_SKIP_BYTES total, then fall through to writing
+         * whatever's left of this same block. */
+        if (s_ota_skipped_bytes < OTA_HEADER_SKIP_BYTES) {
+            uint32_t to_skip = OTA_HEADER_SKIP_BYTES - s_ota_skipped_bytes;
+            if (to_skip > block_size) {
+                to_skip = block_size;
+            }
+            s_ota_skipped_bytes += to_skip;
+            block_offset = to_skip;
+        }
+
+        if (block_offset < block_size) {
+            ret = esp_ota_write(s_ota_handle, block + block_offset, block_size - block_offset);
+            if (ret == ESP_OK) {
+                s_ota_written_bytes += (block_size - block_offset);
+            }
+        }
+        break;
+    }
+
+    case EZB_ZCL_OTA_UPGRADE_PROGRESS_CHECK:
+        if (s_ota_written_bytes != s_ota_expected_bytes) {
+            ESP_LOGE(TAG, "OTA: size mismatch, wrote %lu expected %lu", (unsigned long)s_ota_written_bytes,
+                     (unsigned long)s_ota_expected_bytes);
+            ret = ESP_ERR_INVALID_SIZE;
+        } else {
+            ESP_LOGI(TAG, "OTA: image size check passed (%lu bytes)", (unsigned long)s_ota_written_bytes);
+        }
+        break;
+
+    case EZB_ZCL_OTA_UPGRADE_PROGRESS_APPLY:
+        ret = esp_ota_end(s_ota_handle);
+        if (ret == ESP_OK) {
+            ret = esp_ota_set_boot_partition(s_ota_partition);
+        }
+        break;
+
+    case EZB_ZCL_OTA_UPGRADE_PROGRESS_FINISH:
+        ESP_LOGW(TAG, "OTA: update applied, rebooting");
+        esp_restart();
+        break; /* unreachable */
+
+    case EZB_ZCL_OTA_UPGRADE_PROGRESS_ABORT:
+        ESP_LOGW(TAG, "OTA: aborted");
+        esp_ota_abort(s_ota_handle);
+        s_ota_handle = 0;
+        s_ota_partition = NULL;
+        break;
+
+    default:
+        ESP_LOGW(TAG, "OTA: unhandled progress stage(0x%02x)", message->in.progress);
+        break;
+    }
+
+    message->out.result = (ret == ESP_OK) ? EZB_ZCL_STATUS_SUCCESS : EZB_ZCL_STATUS_ABORT;
+}
+
 static void zb_zcl_core_action_handler(ezb_zcl_core_action_callback_id_t callback_id, void *message)
 {
     switch (callback_id) {
@@ -378,6 +517,12 @@ static void zb_zcl_core_action_handler(ezb_zcl_core_action_callback_id_t callbac
         zb_on_off_attr_change_handler(msg);
         zb_auto_enable_attr_change_handler(msg);
         zb_setpoint_attr_change_handler(msg);
+    } break;
+    case EZB_ZCL_CORE_OTA_UPGRADE_QUERY_NEXT_IMAGE_RSP_CB_ID: {
+        zb_ota_query_next_image_rsp_handler((ezb_zcl_ota_upgrade_query_next_image_rsp_message_t *)message);
+    } break;
+    case EZB_ZCL_CORE_OTA_UPGRADE_CLIENT_PROGRESS_CB_ID: {
+        zb_ota_progress_handler((ezb_zcl_ota_upgrade_client_progress_message_t *)message);
     } break;
     case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID: {
         ezb_zcl_cmd_default_rsp_message_t *rsp = (ezb_zcl_cmd_default_rsp_message_t *)message;
@@ -475,6 +620,13 @@ static bool zb_app_signal_handler(const ezb_app_signal_t *app_signal)
              * of retrying forever; needs another 5s BOOT hold to try again. */
             s_pairing_mode_active = false;
             ESP_LOGW(TAG, "Pairing window closed without joining (status 0x%02x) - hold BOOT again to retry", status);
+        } else if (!s_pairing_mode_active && ezb_bdb_is_factory_new()) {
+            /* A factory-new device only steers inside a pairing window. The
+             * stack can deliver more than one STEERING result per attempt,
+             * so a second failure can arrive after the branch above already
+             * closed the window - without this check it fell through to the
+             * retry below and kept steering forever, outside any window. */
+            ESP_LOGD(TAG, "Ignoring steering failure (status 0x%02x) outside pairing window", status);
         } else {
             ESP_LOGW(TAG, "Failed to join network with status(0x%02x), retrying", status);
             zb_schedule_commissioning_retry(EZB_BDB_MODE_NETWORK_STEERING, 1000);
@@ -532,6 +684,30 @@ static esp_err_t zb_create_device(void)
     ezb_zha_mains_power_outlet_config_t pump_cfg = EZB_ZHA_MAINS_POWER_OUTLET_CONFIG();
     ezb_af_ep_desc_t pump_ep = ezb_zha_create_mains_power_outlet(APP_EP_PUMP_RELAY, &pump_cfg);
     zb_set_basic_cluster_strings(pump_ep);
+
+    /* OTA Upgrade client cluster, piggybacked onto the pump relay endpoint
+     * rather than a dedicated endpoint of its own - same choice Espressif's
+     * own OTA client example makes (adding it to their on/off-light
+     * endpoint), and it avoids minting a new endpoint whose only purpose
+     * would be hosting this cluster. See zb_ota_progress_handler() above for
+     * the actual update flow, and tools/package_ota_image.py /
+     * zigbee2mqtt/ota/README.md for how an image gets produced and served. */
+    ezb_zcl_ota_upgrade_cluster_client_config_t ota_cfg = {
+        .manufacturer_id = APP_OTA_MANUFACTURER_ID,
+        .image_type_id = APP_OTA_IMAGE_TYPE,
+    };
+    ezb_zcl_cluster_desc_t ota_client_desc = ezb_zcl_ota_upgrade_create_cluster_desc(&ota_cfg, EZB_ZCL_CLUSTER_CLIENT);
+    ESP_RETURN_ON_ERROR(ezb_af_endpoint_add_cluster_desc(pump_ep, ota_client_desc), TAG,
+                         "Failed to add OTA client cluster");
+    uint32_t ota_initial_file_version = APP_OTA_FILE_VERSION;
+    ESP_RETURN_ON_ERROR(ezb_zcl_ota_upgrade_cluster_desc_add_attr(ota_client_desc,
+                                                                  EZB_ZCL_ATTR_OTA_UPGRADE_CURRENT_FILE_VERSION_ID,
+                                                                  &ota_initial_file_version),
+                         TAG, "Failed to set OTA current file version");
+    /* (Download block size is set after ezb_af_device_desc_register() below -
+     * calling it here, before the endpoint is registered, asserts inside
+     * ota_upgrade_downloading_context_get() and boot-loops the device.) */
+
     ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, pump_ep), TAG, "Failed to add pump relay endpoint");
 
     /* Plain On/Off cluster used as a kill switch for the hysteresis loop
@@ -569,10 +745,45 @@ static esp_err_t zb_create_device(void)
     int16_t initial_setpoint_centidegrees = s_pool_setpoint_centidegrees;
     ezb_zcl_thermostat_cluster_desc_add_attr(thermostat_desc, EZB_ZCL_ATTR_THERMOSTAT_OCCUPIED_HEATING_SETPOINT_ID,
                                              &initial_setpoint_centidegrees);
+    /* An optional attribute added after creation doesn't get the REPORTING
+     * access flag, so no reporting slot is allocated for it at registration:
+     * the boot log warned "No reporting slot found for endpoint 14" and Z2M's
+     * configReport failed with UNREPORTABLE_ATTRIBUTE. Set it explicitly
+     * (before ezb_af_device_desc_register()). */
+    ezb_zcl_attr_desc_t setpoint_attr = ezb_zcl_cluster_get_attr_desc(
+        thermostat_desc, EZB_ZCL_ATTR_THERMOSTAT_OCCUPIED_HEATING_SETPOINT_ID, EZB_ZCL_STD_MANUF_CODE);
+    if (setpoint_attr != EZB_INVALID_ZCL_ATTR_DESC) {
+        ezb_zcl_attr_desc_set_access(setpoint_attr,
+                                     ezb_zcl_attr_desc_get_access(setpoint_attr) | EZB_ZCL_ATTR_ACCESS_REPORTING);
+    } else {
+        ESP_LOGW(TAG, "OccupiedHeatingSetpoint attribute not found - setpoint won't be reportable");
+    }
     zb_set_basic_cluster_strings(setpoint_ep);
     ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, setpoint_ep), TAG, "Failed to add pool setpoint endpoint");
 
+    /* Stale-reading fail-safe flags (see pump_control.c's sensor_health_update()) -
+     * plain On/Off clusters purely for visibility in Z2M/Home Assistant, same
+     * pattern as the auto-enable kill switch above. Default off (no fault),
+     * which is already EZB_ZHA_ON_OFF_LIGHT_CONFIG()'s startup state. */
+    ezb_zha_on_off_light_config_t collector_fault_cfg = EZB_ZHA_ON_OFF_LIGHT_CONFIG();
+    ezb_af_ep_desc_t collector_fault_ep = ezb_zha_create_on_off_light(APP_EP_COLLECTOR_FAULT, &collector_fault_cfg);
+    zb_set_basic_cluster_strings(collector_fault_ep);
+    ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, collector_fault_ep), TAG,
+                         "Failed to add collector fault endpoint");
+
+    ezb_zha_on_off_light_config_t pool_fault_cfg = EZB_ZHA_ON_OFF_LIGHT_CONFIG();
+    ezb_af_ep_desc_t pool_fault_ep = ezb_zha_create_on_off_light(APP_EP_POOL_FAULT, &pool_fault_cfg);
+    zb_set_basic_cluster_strings(pool_fault_ep);
+    ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, pool_fault_ep), TAG, "Failed to add pool fault endpoint");
+
     ESP_RETURN_ON_ERROR(ezb_af_device_desc_register(dev_desc), TAG, "Failed to register device descriptor");
+
+    /* Must come after registration: the OTA client's per-endpoint download
+     * context only exists once the endpoint is registered with the stack. */
+    /* Non-fatal: on failure the client just uses the SDK's default block size. */
+    if (ezb_zcl_ota_upgrade_set_download_block_size(APP_EP_PUMP_RELAY, APP_OTA_DOWNLOAD_BLOCK_SIZE) != EZB_ERR_NONE) {
+        ESP_LOGW(TAG, "OTA: failed to set download block size, using SDK default");
+    }
 
     uint8_t auto_enable_startup_value = s_auto_control_enabled ? 1 : 0;
     ezb_zcl_set_attr_value(APP_EP_AUTO_ENABLE, EZB_ZCL_CLUSTER_ID_ON_OFF, EZB_ZCL_CLUSTER_SERVER,
@@ -728,6 +939,15 @@ void zb_main_set_pump_state(bool on)
      * for automatic control, only for a genuine remote On/Off write. Drive
      * it directly here instead of depending on that callback. */
     relay_set(on);
+}
+
+void zb_main_report_sensor_fault(uint8_t endpoint_id, bool faulted)
+{
+    uint8_t value = faulted ? 1 : 0;
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_zcl_set_attr_value(endpoint_id, EZB_ZCL_CLUSTER_ID_ON_OFF, EZB_ZCL_CLUSTER_SERVER,
+                           EZB_ZCL_ATTR_ON_OFF_ON_OFF_ID, EZB_ZCL_STD_MANUF_CODE, &value, false);
+    esp_zigbee_lock_release();
 }
 
 bool zb_main_is_manual_override_active(void)

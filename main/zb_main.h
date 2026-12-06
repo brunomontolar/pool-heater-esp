@@ -1,8 +1,9 @@
 /*
- * Zigbee stack bring-up: one 5-endpoint HA device (two Temperature
+ * Zigbee stack bring-up: one 7-endpoint HA device (two Temperature
  * Measurement sensors, one On/Off-controlled mains relay, an On/Off
- * auto-control kill switch, and a Thermostat-cluster heating setpoint)
- * joining an existing Zigbee2MQTT (SLZB-06) network as a Router.
+ * auto-control kill switch, a Thermostat-cluster heating setpoint, and two
+ * On/Off stale-reading fail-safe flags) joining an existing Zigbee2MQTT
+ * (SLZB-06) network as a Router.
  */
 #pragma once
 
@@ -26,6 +27,13 @@ void zb_main_report_temperature(uint8_t endpoint_id, int16_t centidegrees);
  * overridden state - that path is handled internally when Home
  * Assistant/Z2M writes the attribute directly. */
 void zb_main_set_pump_state(bool on);
+
+/* Push the stale-reading fail-safe flag (APP_EP_COLLECTOR_FAULT or
+ * APP_EP_POOL_FAULT) to the corresponding On/Off attribute. Safe to call
+ * from any task. Purely a diagnostic indicator - nothing reads this back on
+ * the device side, so a stray network write to it has no effect and gets
+ * overwritten on the next control loop cycle anyway. */
+void zb_main_report_sensor_fault(uint8_t endpoint_id, bool faulted);
 
 /* True if a manual on/off write from the network is still within its
  * override window (see APP_MANUAL_OVERRIDE_TIMEOUT_MS in app_config.h).

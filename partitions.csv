@@ -3,6 +3,20 @@
 nvs,        data, nvs,      ,        0x6000,
 otadata,    data, ota,      ,        0x2000,
 phy_init,   data, phy,      ,        0x1000,
-factory,    app,  factory,  ,        1200K,
+# Two OTA app slots (no `factory`), so updates alternate ota_0 <-> ota_1
+# (see main/zb_main.c's OTA Upgrade client). A factory + single ota_0 layout
+# only supports ONE OTA: once running from ota_0,
+# esp_ota_get_next_update_partition() wraps back to ota_0 itself (the running
+# slot), so every later esp_ota_begin() fails and a USB reflash is needed.
+# With blank otadata (fresh USB flash), the bootloader boots ota_0.
+#
+# ota_0 takes the old `factory` slot's exact place (0x20000, 1200K) and
+# ota_1 goes AFTER zb_storage/zb_fct, so those two keep the same offsets
+# (0x14c000 / 0x150000) as the pre-OTA layout: devices migrating from the
+# old firmware over USB keep their Zigbee pairing instead of needing a
+# re-pair. Total flash used (~2.6MB) assumes the XIAO ESP32C6's 4MB chip
+# (CONFIG_ESPTOOLPY_FLASHSIZE_4MB in sdkconfig.defaults).
+ota_0,      app,  ota_0,    0x20000, 1200K,
 zb_storage, data, nvs,      ,        16K,
 zb_fct,     data, fat,      ,        1K,
+ota_1,      app,  ota_1,    ,        1200K,

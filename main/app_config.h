@@ -67,15 +67,29 @@ extern "C" {
 #define APP_LED_ACTIVE_HIGH       0
 #define APP_LED_BLINK_INTERVAL_MS 300 /* toggle period while pairing (~1.7Hz) */
 
+/* XIAO ESP32C6 RF switch (onboard ceramic antenna vs U.FL connector).
+ * Nothing in ESP-IDF configures it (Seeed's Arduino variant does, at boot):
+ * left alone, GPIO3 floats and the radio only gets a weak, leaky path - seen
+ * here as every router's link quality below the stack's default join
+ * threshold, plus timeouts on the TC link key exchange and Z2M interview.
+ * GPIO3 low enables the switch; GPIO14 selects the antenna (low = onboard
+ * ceramic, high = external U.FL). Set APP_RF_USE_EXTERNAL_ANTENNA to 1 only
+ * if an antenna is actually connected to the U.FL port. */
+#define APP_RF_SWITCH_ENABLE_GPIO   GPIO_NUM_3
+#define APP_RF_ANTENNA_SELECT_GPIO  GPIO_NUM_14
+#define APP_RF_USE_EXTERNAL_ANTENNA 0
+
 /* ---------------------------------------------------------------------- */
 /* Zigbee endpoints (HA profile)                                          */
 /* ---------------------------------------------------------------------- */
 
-#define APP_EP_THERMISTOR_1  10 /* Temperature Measurement cluster (0x0402) */
-#define APP_EP_THERMISTOR_2  11 /* Temperature Measurement cluster (0x0402) */
-#define APP_EP_PUMP_RELAY    12 /* On/Off cluster (0x0006)                  */
-#define APP_EP_AUTO_ENABLE   13 /* On/Off cluster (0x0006) - gates hysteresis control */
-#define APP_EP_POOL_SETPOINT 14 /* Thermostat cluster (0x0201) - OccupiedHeatingSetpoint */
+#define APP_EP_THERMISTOR_1     10 /* Temperature Measurement cluster (0x0402) */
+#define APP_EP_THERMISTOR_2     11 /* Temperature Measurement cluster (0x0402) */
+#define APP_EP_PUMP_RELAY       12 /* On/Off cluster (0x0006); also hosts the OTA Upgrade client cluster (0x0019) */
+#define APP_EP_AUTO_ENABLE      13 /* On/Off cluster (0x0006) - gates hysteresis control */
+#define APP_EP_POOL_SETPOINT    14 /* Thermostat cluster (0x0201) - OccupiedHeatingSetpoint */
+#define APP_EP_COLLECTOR_FAULT  15 /* On/Off cluster (0x0006) - stale-reading fail-safe flag, THERMISTOR_1 */
+#define APP_EP_POOL_FAULT       16 /* On/Off cluster (0x0006) - stale-reading fail-safe flag, THERMISTOR_2 */
 
 /* ZCL string attributes are length-prefixed: first byte = length, then the
  * bytes themselves (no NUL terminator). Keep the \xNN prefix in sync with the
@@ -105,6 +119,15 @@ extern "C" {
  * control before the hysteresis loop resumes driving the relay itself. */
 #define APP_MANUAL_OVERRIDE_TIMEOUT_MS (30 * 60 * 1000) /* 30 minutes */
 
+/* Fail-safe for a thermistor channel that reads exactly the same value for
+ * too long - seen in practice as a collector reading stuck at a stale,
+ * previously-hot value that kept the pump running and actively cooled the
+ * pool through a since-cooled collector. Real sensor noise/drift makes a
+ * perfectly flat reading implausible over this long, so it's treated as the
+ * channel being stuck rather than the temperature genuinely holding still.
+ * See pump_control.c's sensor_health_update(). */
+#define APP_STALE_READING_TIMEOUT_MS (5 * 60 * 1000) /* 5 minutes */
+
 /* Default pool heating setpoint (APP_EP_POOL_SETPOINT's OccupiedHeatingSetpoint),
  * in centidegrees C. Once the pool thermistor reads at or above this, the
  * hysteresis loop won't (re)start the pump even if the collector is hot
@@ -122,10 +145,11 @@ extern "C" {
 #define APP_NVS_KEY_AUTO_ENABLE "auto_en"
 #define APP_NVS_KEY_SETPOINT    "setpoint"
 
-/* Guaranteed heartbeat ceiling shared by all five endpoints' reporting: even
- * with nothing changed, each pushes an update at least this often. Kept as
- * one shared constant so the "is it still alive" cadence is the same across
- * every endpoint rather than a confusing mix of intervals. */
+/* Guaranteed heartbeat ceiling shared by every reporting-capable endpoint's
+ * configuration below: even with nothing changed, each pushes an update at
+ * least this often. Kept as one shared constant so the "is it still alive"
+ * cadence is the same across every endpoint rather than a confusing mix of
+ * intervals. */
 #define APP_HEARTBEAT_MAX_INTERVAL_S 90
 
 /* Zigbee attribute reporting (Temperature Measurement, endpoints 10 & 11). */
@@ -150,6 +174,31 @@ extern "C" {
 #define APP_SETPOINT_REPORT_MIN_INTERVAL_S 1
 #define APP_SETPOINT_REPORT_MAX_INTERVAL_S APP_HEARTBEAT_MAX_INTERVAL_S
 #define APP_SETPOINT_REPORT_DELTA_CENTIDEGREES 10 /* 0.10C */
+
+/* ---------------------------------------------------------------------- */
+/* Over-the-air firmware update (OTA Upgrade cluster, 0x0019, on ep 12)   */
+/* ---------------------------------------------------------------------- */
+
+/* This device was never CSA-certified, so there's no officially assigned
+ * Zigbee manufacturer code for it - these are private, arbitrary values
+ * used only to match the device's OTA client against the image Z2M offers
+ * from its local OTA override index (see zigbee2mqtt/ota/README.md). They
+ * must stay exactly in sync with the --manufacturer-id/--image-type given
+ * to tools/package_ota_image.py when building a release image. */
+#define APP_OTA_MANUFACTURER_ID 0x8001
+#define APP_OTA_IMAGE_TYPE      0x0001
+
+/* Bump this (and pass a higher --file-version to tools/package_ota_image.py
+ * for the new release) every time you cut a release. Z2M/zigbee-herdsman
+ * only offers an image whose embedded file version is greater than what the
+ * device last reported here (EZB_ZCL_ATTR_OTA_UPGRADE_CURRENT_FILE_VERSION_ID
+ * in zb_main.c), so this must be bumped *before* flashing a release that you
+ * intend to be the OTA baseline for the next one. */
+#define APP_OTA_FILE_VERSION 0x00000001
+
+/* ZCL OTA block size - matches Espressif's own esp-zigbee-sdk OTA client
+ * example for this SDK version (examples/ota_upgrade/ota_client). */
+#define APP_OTA_DOWNLOAD_BLOCK_SIZE 223
 
 #ifdef __cplusplus
 }

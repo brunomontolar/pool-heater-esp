@@ -39,6 +39,8 @@ const EP_POOL = 11;      /* APP_EP_THERMISTOR_2 - pool water temperature */
 const EP_PUMP = 12;      /* APP_EP_PUMP_RELAY */
 const EP_AUTO_CONTROL = 13; /* APP_EP_AUTO_ENABLE */
 const EP_SETPOINT = 14;  /* APP_EP_POOL_SETPOINT */
+const EP_COLLECTOR_FAULT = 15; /* APP_EP_COLLECTOR_FAULT - stale-reading fail-safe flag */
+const EP_POOL_FAULT = 16;      /* APP_EP_POOL_FAULT - stale-reading fail-safe flag */
 
 /* Must mirror the firmware's own reporting config in main/app_config.h
  * (APP_REPORT_MIN_INTERVAL_S / APP_REPORT_MAX_INTERVAL_S /
@@ -51,11 +53,16 @@ const EP_SETPOINT = 14;  /* APP_EP_POOL_SETPOINT */
  * time even though it was reporting exactly as configured. */
 const TEMPERATURE_REPORTING_OVERRIDE = {min: 5, max: 90, change: 20};
 
+/* Same trap for the setpoint: reporting.thermostatOccupiedHeatingSetpoint()
+ * defaults to a 3600s max interval. Mirror APP_SETPOINT_REPORT_* in
+ * main/app_config.h (1s min, 90s heartbeat, 0.10C change). */
+const SETPOINT_REPORTING_OVERRIDE = {min: 1, max: 90, change: 10};
+
 const definition = {
     zigbeeModel: ['TempPump'],
     model: 'TempPump',
     vendor: 'PoolCtrl',
-    description: 'Solar pool heater pump controller (collector/pool thermistors, pump relay, auto-control switch, heating setpoint)',
+    description: 'Solar pool heater pump controller (collector/pool thermistors, pump relay, auto-control switch, heating setpoint, stuck-sensor fail-safe flags)',
     /* fz.thermostat (not a nonexistent fz.thermostat_occupied_heating_setpoint) is
      * the real, generic hvacThermostat fromZigbee converter - it maps the
      * cluster's occupiedHeatingSetpoint field to the `occupied_heating_setpoint`
@@ -63,6 +70,13 @@ const definition = {
      * thermostat attributes we don't use here. */
     fromZigbee: [fz.temperature, fz.on_off, fz.thermostat],
     toZigbee: [tz.on_off, tz.thermostat_occupied_heating_setpoint],
+    /* `true` enables Z2M's generic OTA support (query/update commands,
+     * progress reporting) without a manufacturerName/modelId match
+     * descriptor - this device isn't on the public zigbee-OTA index, so
+     * matching happens entirely through Z2M's local override index instead
+     * (manufacturerCode/imageType/fileVersion in the image itself). See
+     * zigbee2mqtt/ota/README.md for how to build and serve an image. */
+    ota: true,
     exposes: [
         e.temperature().withEndpoint('collector').withDescription('Solar collector temperature'),
         e.temperature().withEndpoint('pool').withDescription('Pool water temperature'),
@@ -76,9 +90,24 @@ const definition = {
             .withUnit('°C').withValueMin(0).withValueMax(50).withValueStep(0.1)
             .withDescription('Pool heating setpoint. The pump will not turn on - and stops immediately if ' +
                 'already running - once the pool sensor reaches this temperature.'),
+        /* Device-driven status flags, not user controls - the firmware
+         * overwrites these every control loop cycle (5s), so a write from
+         * Z2M/HA has no lasting effect. Exposed as e.switch() purely to reuse
+         * the same fz.on_off/tz.on_off converters as the pump/auto_control
+         * endpoints above; there's no dedicated read-only binary type wired
+         * into this converter's fromZigbee/toZigbee lists. */
+        e.switch().withEndpoint('collector_fault')
+            .withDescription('Fail-safe: ON means the collector thermistor reading has not changed in 5+ ' +
+                'minutes and is presumed stuck, so automatic pump control is disabled until it recovers.'),
+        e.switch().withEndpoint('pool_fault')
+            .withDescription('Fail-safe: ON means the pool thermistor reading has not changed in 5+ minutes ' +
+                'and is presumed stuck, so automatic pump control is disabled until it recovers.'),
     ],
     endpoint: (device) => {
-        return {collector: EP_COLLECTOR, pool: EP_POOL, pump: EP_PUMP, auto_control: EP_AUTO_CONTROL, setpoint: EP_SETPOINT};
+        return {
+            collector: EP_COLLECTOR, pool: EP_POOL, pump: EP_PUMP, auto_control: EP_AUTO_CONTROL,
+            setpoint: EP_SETPOINT, collector_fault: EP_COLLECTOR_FAULT, pool_fault: EP_POOL_FAULT,
+        };
     },
     meta: {multiEndpoint: true},
     configure: async (device, coordinatorEndpoint, logger) => {
@@ -100,7 +129,15 @@ const definition = {
 
         const setpointEp = device.getEndpoint(EP_SETPOINT);
         await reporting.bind(setpointEp, coordinatorEndpoint, ['hvacThermostat']);
-        await reporting.thermostatOccupiedHeatingSetpoint(setpointEp);
+        await reporting.thermostatOccupiedHeatingSetpoint(setpointEp, SETPOINT_REPORTING_OVERRIDE);
+
+        const collectorFaultEp = device.getEndpoint(EP_COLLECTOR_FAULT);
+        await reporting.bind(collectorFaultEp, coordinatorEndpoint, ['genOnOff']);
+        await reporting.onOff(collectorFaultEp);
+
+        const poolFaultEp = device.getEndpoint(EP_POOL_FAULT);
+        await reporting.bind(poolFaultEp, coordinatorEndpoint, ['genOnOff']);
+        await reporting.onOff(poolFaultEp);
     },
 };
 
