@@ -74,7 +74,20 @@ extern "C" {
  * threshold, plus timeouts on the TC link key exchange and Z2M interview.
  * GPIO3 low enables the switch; GPIO14 selects the antenna (low = onboard
  * ceramic, high = external U.FL). Set APP_RF_USE_EXTERNAL_ANTENNA to 1 only
- * if an antenna is actually connected to the U.FL port. */
+ * if an antenna is actually connected to the U.FL port.
+ *
+ * REGRESSION UNDER INVESTIGATION: reported average LQI collapsed from
+ * ~60-70 to <10 on real hardware with no external antenna attached (so
+ * APP_RF_USE_EXTERNAL_ANTENNA=0, matching the actual wiring) after this was
+ * added - far too severe to be an antenna mismatch, which points at the
+ * GPIO numbers/polarity above being wrong for this specific unit rather
+ * than the fix itself being a bad idea. APP_RF_SWITCH_CONFIGURE lets you
+ * bypass this entirely (leaving both pins untouched, i.e. floating, exactly
+ * like every version before 4d33aac) to A/B test whether this code is
+ * actually the cause before trying to correct the GPIO assumptions
+ * themselves. Set back to 1 once the real pin mapping/polarity for this
+ * board is confirmed. */
+#define APP_RF_SWITCH_CONFIGURE     0
 #define APP_RF_SWITCH_ENABLE_GPIO   GPIO_NUM_3
 #define APP_RF_ANTENNA_SELECT_GPIO  GPIO_NUM_14
 #define APP_RF_USE_EXTERNAL_ANTENNA 0
