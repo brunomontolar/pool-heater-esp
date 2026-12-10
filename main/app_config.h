@@ -175,6 +175,27 @@ extern "C" {
 #define APP_SETPOINT_REPORT_MAX_INTERVAL_S APP_HEARTBEAT_MAX_INTERVAL_S
 #define APP_SETPOINT_REPORT_DELTA_CENTIDEGREES 10 /* 0.10C */
 
+/* How often zb_main.c re-applies zb_configure_all_reporting() for the
+ * lifetime of the connection, not just once at boot.
+ *
+ * Observed repeatedly in the field: temperature/state reports freeze (Z2M
+ * still gets a heartbeat on schedule, but with a stale value that stopped
+ * tracking reality) for extended periods, and the only thing that has ever
+ * fixed it is Z2M's "Reconfigure" action - which just sends a fresh ZCL
+ * Configure Reporting command over the network. That command is handled
+ * entirely inside esp-zigbee-lib's own prebuilt binary (not this
+ * codebase), so whatever state it resets on the way in is invisible to us -
+ * there's no source here to fix. Ruled out as the cause: a stuck ADC
+ * reading (the stale-reading fail-safe's fault flags never tripped during
+ * these freezes) and RF/WiFi channel interference (recurred even after
+ * fixing a confirmed 2.4GHz WiFi/Zigbee channel overlap).
+ *
+ * Since Reconfigure's effect can't be reproduced by fixing anything in our
+ * code, this has the device do the same thing to itself on a timer instead
+ * of waiting for a human to notice and click it - see
+ * zb_start_reporting_refresh_timer() in zb_main.c. */
+#define APP_REPORTING_REFRESH_INTERVAL_MS (30 * 60 * 1000) /* 30 minutes */
+
 /* ---------------------------------------------------------------------- */
 /* Over-the-air firmware update (OTA Upgrade cluster, 0x0019, on ep 12)   */
 /* ---------------------------------------------------------------------- */

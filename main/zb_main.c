@@ -304,6 +304,46 @@ static void zb_configure_all_reporting(void)
     zb_configure_on_off_reporting(APP_EP_POOL_FAULT);
 }
 
+/* Periodically re-applies the exact same reporting config as above, for as
+ * long as the device stays powered - see APP_REPORTING_REFRESH_INTERVAL_MS
+ * in app_config.h for why. Runs from the esp_timer task, a different
+ * context than the Zigbee signal handler zb_configure_all_reporting() is
+ * normally called from, so (unlike that call site) this one needs the
+ * Zigbee lock explicitly - same pattern as zb_retry_timer_cb(). */
+static void zb_reporting_refresh_timer_cb(void *arg)
+{
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    zb_configure_all_reporting();
+    esp_zigbee_lock_release();
+    ESP_LOGI(TAG, "Periodic reporting refresh applied");
+}
+
+/* Idempotent: safe to call every time EZB_BDB_SIGNAL_DEVICE_FIRST_START/
+ * REBOOT fires, which only happens once per actual power cycle in
+ * practice, but costs nothing to guard against creating a second timer if
+ * that ever changes. */
+static void zb_start_reporting_refresh_timer(void)
+{
+    static bool started = false;
+    static esp_timer_handle_t timer;
+
+    if (started) {
+        return;
+    }
+    started = true;
+
+    const esp_timer_create_args_t timer_args = {
+        .callback = zb_reporting_refresh_timer_cb,
+        .name = "zb_report_refresh",
+    };
+    if (esp_timer_create(&timer_args, &timer) != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to create periodic reporting refresh timer");
+        return;
+    }
+    esp_timer_start_periodic(timer, (uint64_t)APP_REPORTING_REFRESH_INTERVAL_MS * 1000);
+    ESP_LOGI(TAG, "Periodic reporting refresh timer started (every %dms)", APP_REPORTING_REFRESH_INTERVAL_MS);
+}
+
 /* ---------------------------------------------------------------------- */
 /* On/Off cluster write handling (Home Assistant/Z2M -> device)            */
 /* ---------------------------------------------------------------------- */
@@ -576,6 +616,7 @@ static bool zb_app_signal_handler(const ezb_app_signal_t *app_signal)
              * boot (see zb_main_task below), so reporting info has to be
              * (re)configured every boot too - not just on first commissioning. */
             zb_configure_all_reporting();
+            zb_start_reporting_refresh_timer();
             bool factory_new = ezb_bdb_is_factory_new();
             ESP_LOGI(TAG, "Device started up in%s factory-reset mode", factory_new ? "" : " non");
             if (factory_new) {
