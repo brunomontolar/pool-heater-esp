@@ -517,6 +517,7 @@ static esp_err_t zb_create_device(void)
     ezb_zha_temperature_sensor_config_t therm_cfg = EZB_ZHA_TEMPERATURE_SENSOR_CONFIG();
     therm_cfg.temp_meas_cfg.min_measured_value = APP_TEMP_SENSOR_MIN_CENTIDEGREES;
     therm_cfg.temp_meas_cfg.max_measured_value = APP_TEMP_SENSOR_MAX_CENTIDEGREES;
+    therm_cfg.basic_cfg.power_source = APP_ZB_POWER_SOURCE;
 
     ezb_af_ep_desc_t therm1_ep = ezb_zha_create_temperature_sensor(APP_EP_THERMISTOR_1, &therm_cfg);
     ezb_af_ep_desc_t therm2_ep = ezb_zha_create_temperature_sensor(APP_EP_THERMISTOR_2, &therm_cfg);
@@ -530,6 +531,7 @@ static esp_err_t zb_create_device(void)
      * shape as ezb_zha_create_on_off_light(), but semantically correct for a
      * relay driving a pump rather than a light. */
     ezb_zha_mains_power_outlet_config_t pump_cfg = EZB_ZHA_MAINS_POWER_OUTLET_CONFIG();
+    pump_cfg.basic_cfg.power_source = APP_ZB_POWER_SOURCE;
     ezb_af_ep_desc_t pump_ep = ezb_zha_create_mains_power_outlet(APP_EP_PUMP_RELAY, &pump_cfg);
     zb_set_basic_cluster_strings(pump_ep);
     ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, pump_ep), TAG, "Failed to add pump relay endpoint");
@@ -541,6 +543,7 @@ static esp_err_t zb_create_device(void)
      * = automatic control enabled) is forced below since ezb_zha_create_*
      * config macros don't expose a documented "startup on/off" field. */
     ezb_zha_on_off_light_config_t auto_enable_cfg = EZB_ZHA_ON_OFF_LIGHT_CONFIG();
+    auto_enable_cfg.basic_cfg.power_source = APP_ZB_POWER_SOURCE;
     ezb_af_ep_desc_t auto_enable_ep = ezb_zha_create_on_off_light(APP_EP_AUTO_ENABLE, &auto_enable_cfg);
     zb_set_basic_cluster_strings(auto_enable_ep);
     ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, auto_enable_ep), TAG, "Failed to add auto-enable endpoint");
@@ -559,6 +562,7 @@ static esp_err_t zb_create_device(void)
      * adds the (also optional) manufacturer/model strings to the Basic
      * cluster below. */
     ezb_zha_thermostat_config_t setpoint_cfg = EZB_ZHA_THERMOSTAT_CONFIG();
+    setpoint_cfg.basic_cfg.power_source = APP_ZB_POWER_SOURCE;
     ezb_af_ep_desc_t setpoint_ep = ezb_zha_create_thermostat(APP_EP_POOL_SETPOINT, &setpoint_cfg);
     ezb_zcl_cluster_desc_t thermostat_desc =
         ezb_af_endpoint_get_cluster_desc(setpoint_ep, EZB_ZCL_CLUSTER_ID_THERMOSTAT, EZB_ZCL_CLUSTER_SERVER);

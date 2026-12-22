@@ -67,6 +67,15 @@ extern "C" {
 #define APP_LED_ACTIVE_HIGH       0
 #define APP_LED_BLINK_INTERVAL_MS 300 /* toggle period while pairing (~1.7Hz) */
 
+/* XIAO ESP32C6 RF switch (onboard ceramic antenna vs U.FL connector).
+ * ESP-IDF doesn't configure it (Seeed's Arduino variant does, at boot).
+ * GPIO3 low enables the switch; GPIO14 selects the antenna (low = onboard
+ * ceramic, high = external U.FL). An antenna must be connected to the U.FL
+ * port when APP_RF_USE_EXTERNAL_ANTENNA is 1. */
+#define APP_RF_SWITCH_ENABLE_GPIO   GPIO_NUM_3
+#define APP_RF_ANTENNA_SELECT_GPIO  GPIO_NUM_14
+#define APP_RF_USE_EXTERNAL_ANTENNA 1
+
 /* ---------------------------------------------------------------------- */
 /* Zigbee endpoints (HA profile)                                          */
 /* ---------------------------------------------------------------------- */
@@ -82,6 +91,11 @@ extern "C" {
  * string length if you rename these. */
 #define APP_ZB_MANUFACTURER_NAME "\x08" "PoolCtrl"
 #define APP_ZB_MODEL_IDENTIFIER  "\x08" "TempPump"
+
+/* Basic cluster PowerSource (0x0007), read by Z2M at interview. The ZHA
+ * config macros default it to 0x00 (Unknown), which Z2M shows as "Unknown"
+ * under the device type. This device is always powered, never on battery. */
+#define APP_ZB_POWER_SOURCE EZB_ZCL_BASIC_POWER_SOURCE_SINGLE_PHASE_MAINS
 
 #define APP_ZB_STORAGE_PARTITION_NAME "zb_storage"
 
