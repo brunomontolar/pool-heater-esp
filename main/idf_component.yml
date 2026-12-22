@@ -7,4 +7,4 @@ dependencies:
   ## `ezb_*` API). See main/zb_main.c for notes on what changed vs. the older
   ## esp_zb_* API most tutorials still reference.
   espressif/esp-zigbee-lib:
-    version: ">=2.0.0,<3.0.0"
+    version: ">=2.1.1,<3.0.0"

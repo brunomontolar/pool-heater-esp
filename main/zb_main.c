@@ -24,6 +24,7 @@
 
 #include "esp_zigbee.h"
 #include "ezbee/zha.h"
+#include "ezbee/zdo.h"
 
 #include "app_config.h"
 #include "led.h"
@@ -411,6 +412,78 @@ static void zb_start_pairing_mode(void)
 }
 
 /* ---------------------------------------------------------------------- */
+/* Self-binding to the coordinator                                          */
+/* ---------------------------------------------------------------------- */
+
+/* Attribute reports only go to entries in this device's own binding table.
+ * Normally Z2M's configure() creates those entries, but if configure fails
+ * or never runs (e.g. a re-pair where the interview raced a flaky join), the
+ * table stays empty: no heartbeats reach Z2M, "Last seen" freezes and the
+ * device shows Offline even though it's on the network and working. So after
+ * every successful join, bind each reporting endpoint/cluster to the
+ * coordinator (Trust Center) ourselves. A ZDO Bind_req addressed to our own
+ * short address is handled locally - same approach as Espressif's examples.
+ * Re-binding an existing entry is harmless. */
+static const struct {
+    uint8_t ep;
+    uint16_t cluster_id;
+} s_self_bindings[] = {
+    {APP_EP_THERMISTOR_1, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT},
+    {APP_EP_THERMISTOR_2, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT},
+    {APP_EP_PUMP_RELAY, EZB_ZCL_CLUSTER_ID_ON_OFF},
+    {APP_EP_AUTO_ENABLE, EZB_ZCL_CLUSTER_ID_ON_OFF},
+    {APP_EP_POOL_SETPOINT, EZB_ZCL_CLUSTER_ID_THERMOSTAT},
+};
+
+#define APP_COORDINATOR_EP 1 /* Z2M's coordinator endpoint for HA reports */
+
+static void zb_self_bind_cb(const ezb_zdp_bind_req_result_t *result, void *user_ctx)
+{
+    uintptr_t i = (uintptr_t)user_ctx;
+    if (result->error != EZB_ERR_NONE || result->rsp == NULL || result->rsp->status != 0) {
+        ESP_LOGW(TAG, "Self-bind ep %u cluster 0x%04x to coordinator failed (err %d, status 0x%02x)",
+                 s_self_bindings[i].ep, s_self_bindings[i].cluster_id, result->error,
+                 result->rsp ? result->rsp->status : 0xff);
+    } else {
+        ESP_LOGD(TAG, "Self-bound ep %u cluster 0x%04x to coordinator", s_self_bindings[i].ep,
+                 s_self_bindings[i].cluster_id);
+    }
+}
+
+/* Called from the Zigbee task (signal handler), stack lock already held. */
+static void zb_bind_to_coordinator(void)
+{
+    ezb_extaddr_t self_ieee;
+    ezb_extaddr_t tc_ieee;
+    ezb_nwk_get_extended_address(&self_ieee);
+    ezb_aps_get_trust_center_address(&tc_ieee);
+
+    int sent = 0;
+    for (uintptr_t i = 0; i < sizeof(s_self_bindings) / sizeof(s_self_bindings[0]); i++) {
+        ezb_zdo_bind_req_t req = {
+            .dst_nwk_addr = ezb_nwk_get_short_address(),
+            .field = {
+                .src_addr = self_ieee,
+                .src_ep = s_self_bindings[i].ep,
+                .cluster_id = s_self_bindings[i].cluster_id,
+                .dst_addr_mode = EZB_ADDR_MODE_EXT,
+                .dst_addr.extended_addr = tc_ieee,
+                .dst_ep = APP_COORDINATOR_EP,
+            },
+            .cb = zb_self_bind_cb,
+            .user_ctx = (void *)i,
+        };
+        ezb_err_t err = ezb_zdo_bind_req(&req);
+        if (err == EZB_ERR_NONE) {
+            sent++;
+        } else {
+            ESP_LOGW(TAG, "Self-bind request for ep %u failed to send (err %d)", s_self_bindings[i].ep, err);
+        }
+    }
+    ESP_LOGI(TAG, "Sent %d self-bind requests (reports -> coordinator)", sent);
+}
+
+/* ---------------------------------------------------------------------- */
 /* BDB commissioning signal handler (mandatory boilerplate)                */
 /* ---------------------------------------------------------------------- */
 
@@ -469,6 +542,19 @@ static bool zb_app_signal_handler(const ezb_app_signal_t *app_signal)
             int8_t tx_power = 0;
             ezb_get_tx_power(&tx_power);
             ESP_LOGI(TAG, "Radio TX power: %d dBm", tx_power);
+            /* Do locally what Z2M's Reconfigure does, on every successful
+             * (re)join: re-apply reporting config and re-bind every reporting
+             * cluster to the coordinator. Field symptom: after a reconnect,
+             * all attributes stop updating in Z2M until Reconfigure (bind +
+             * Configure Reporting) is clicked. The boot-time reporting setup
+             * above runs before steering, and a background reconnect never
+             * re-ran it. Likely related to the reporting-engine bugs
+             * Espressif acknowledged in esp-zigbee-lib 2.0.4
+             * (espressif/esp-zigbee-sdk#932), but binding loss would give the
+             * same symptom, so both are covered here. */
+            zb_configure_all_reporting();
+            ESP_LOGI(TAG, "Reporting config re-applied after join");
+            zb_bind_to_coordinator();
         } else if (s_pairing_mode_active && esp_timer_get_time() >= s_pairing_deadline_us) {
             /* Pairing window (button-triggered) expired without joining -
              * unlike the background-reconnect case below, give up instead
