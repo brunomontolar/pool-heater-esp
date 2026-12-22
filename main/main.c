@@ -20,14 +20,15 @@ static void rf_switch_init(void)
     gpio_set_level(APP_RF_SWITCH_ENABLE_GPIO, 0);
     vTaskDelay(pdMS_TO_TICKS(100)); /* let the switch power up before selecting */
     gpio_set_level(APP_RF_ANTENNA_SELECT_GPIO, APP_RF_USE_EXTERNAL_ANTENNA ? 1 : 0);
-    ESP_LOGI("MAIN", "RF switch enabled, using %s antenna", APP_RF_USE_EXTERNAL_ANTENNA ? "external U.FL" : "onboard ceramic");
+    ESP_LOGI("MAIN", "RF switch enabled, using %s antenna",
+             APP_RF_USE_EXTERNAL_ANTENNA ? "external U.FL" : "onboard ceramic");
 }
 
 void app_main(void)
 {
-    rf_switch_init();
     ESP_ERROR_CHECK(nvs_flash_init());
 
+    rf_switch_init();
     zb_main_start();
     pump_control_start();
 }
