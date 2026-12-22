@@ -220,15 +220,10 @@ static void zb_schedule_commissioning_retry(ezb_bdb_comm_mode_mask_t mode, uint3
  * setpoint); callers configuring a discrete attribute (On/Off) pass a
  * zero-initialized variable since it doesn't apply there.
  *
- * ASSUMPTION TO VERIFY: this assumes every endpoint/cluster/attribute passed
- * in has a reporting slot pre-allocated by the ZHA config macros in
- * zb_create_device() - true for Temperature Measurement's MeasuredValue
- * (confirmed working), unconfirmed for On/Off's OnOff attribute and
- * especially for Thermostat's OccupiedHeatingSetpoint (added to the cluster
- * descriptor after creation as an optional attribute, see zb_create_device).
- * If unallocated, ezb_zcl_reporting_info_find() below just logs a warning at
- * boot and that attribute falls back to read/write-only (no push reports) -
- * check the boot log after flashing. */
+ * Needs a reporting slot for the attribute. The ZHA config macros allocate
+ * one for MeasuredValue and OnOff; OccupiedHeatingSetpoint gets one from the
+ * REPORTING flag zb_create_device() sets. A missing slot logs a warning here
+ * and that attribute falls back to read/write only (no push reports). */
 static void zb_configure_reporting(uint8_t endpoint_id, uint16_t cluster_id, uint16_t attr_id,
                                     uint16_t min_interval_s, uint16_t max_interval_s,
                                     const ezb_zcl_attr_variable_t *delta, const char *label)
@@ -295,27 +290,12 @@ static void zb_configure_all_reporting(void)
 /* On/Off cluster write handling (Home Assistant/Z2M -> device)            */
 /* ---------------------------------------------------------------------- */
 
-/* CONFIRMED SDK LIMITATION (not just an unallocated slot - actually tried
- * and empirically ruled out both ways to work around it): the pool setpoint
- * (ep 14, Thermostat's OccupiedHeatingSetpoint) cannot be proactively pushed
- * on this SDK version. ezb_zcl_reporting_info_find() returns nothing for it
- * (see zb_create_device()'s comment - it's an optional attribute added to
- * the cluster after creation, and reporting slots are only pre-allocated
- * for the mandatory attributes the ZHA config macro sets up at creation
- * time). The natural workaround, ezb_zcl_report_attr_cmd_req() (used by the
- * SDK's own temperature_sensor.c example to force an immediate report), was
- * tried and failed with EZB_ERR_NOT_FOUND both addressed via the binding
- * table (EZB_ADDR_MODE_NONE) and addressed directly at the coordinator
- * (short address 0x0000) - it turns out to be tied to the same
- * reporting-info table, not a general-purpose "send this value now"
- * command, so neither addressing mode helps.
- *
- * Net effect: endpoints 10-13 all proactively heartbeat within
- * APP_HEARTBEAT_MAX_INTERVAL_S; endpoint 14 remains fully readable/writable
- * (Z2M/Home Assistant already know immediately about changes they make
- * themselves) but won't proactively notify Z2M of a device-initiated change
- * (e.g. reloading a persisted value from NVS after a factory reset) until
- * the next time something reads it. */
+/* The pool setpoint (ep 14, Thermostat's OccupiedHeatingSetpoint) is an
+ * optional attribute added after cluster creation, so it only gets a
+ * reporting slot because zb_create_device() sets its REPORTING access flag
+ * explicitly. Without that, ezb_zcl_reporting_info_find() returns nothing
+ * for it ("No reporting slot found for endpoint 14") and Z2M's configReport
+ * fails with UNREPORTABLE_ATTRIBUTE. */
 
 static void zb_on_off_attr_change_handler(ezb_zcl_set_attr_value_message_t *message)
 {
@@ -659,6 +639,19 @@ static esp_err_t zb_create_device(void)
     int16_t initial_setpoint_centidegrees = s_pool_setpoint_centidegrees;
     ezb_zcl_thermostat_cluster_desc_add_attr(thermostat_desc, EZB_ZCL_ATTR_THERMOSTAT_OCCUPIED_HEATING_SETPOINT_ID,
                                              &initial_setpoint_centidegrees);
+    /* An optional attribute added after creation doesn't get the REPORTING
+     * access flag, so no reporting slot is allocated for it at registration:
+     * the boot log warned "No reporting slot found for endpoint 14" and Z2M's
+     * configReport failed with UNREPORTABLE_ATTRIBUTE. Set it explicitly
+     * (before ezb_af_device_desc_register()). */
+    ezb_zcl_attr_desc_t setpoint_attr = ezb_zcl_cluster_get_attr_desc(
+        thermostat_desc, EZB_ZCL_ATTR_THERMOSTAT_OCCUPIED_HEATING_SETPOINT_ID, EZB_ZCL_STD_MANUF_CODE);
+    if (setpoint_attr != EZB_INVALID_ZCL_ATTR_DESC) {
+        ezb_zcl_attr_desc_set_access(setpoint_attr,
+                                     ezb_zcl_attr_desc_get_access(setpoint_attr) | EZB_ZCL_ATTR_ACCESS_REPORTING);
+    } else {
+        ESP_LOGW(TAG, "OccupiedHeatingSetpoint attribute not found - setpoint won't be reportable");
+    }
     zb_set_basic_cluster_strings(setpoint_ep);
     ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev_desc, setpoint_ep), TAG, "Failed to add pool setpoint endpoint");
 
